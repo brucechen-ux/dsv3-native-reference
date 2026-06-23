@@ -1,0 +1,33 @@
+# Python cache
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# Environment
+venv/
+.venv/
+env/
+ds_env/
+
+# Logs / outputs
+logs/
+outputs/
+runs/
+checkpoints/
+ckpts/
+
+# Model weights
+*.pt
+*.pth
+*.bin
+*.safetensors
+*.ckpt
+
+# Understand Anything local cache
+.understand-anything/
+
+# IDE / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
