@@ -4,8 +4,10 @@ import torch
 from dsv3_native import DSV3ForCausalLM, build_adamw, set_seed, tiny_dsv3_config
 from dsv3_native.numpy_gradcheck import (
     adamw_numpy_step,
+    classify_route_samples,
     dense_micro_config,
     finite_difference_samples,
+    finite_difference_stable_samples,
     iter_parameter_indices,
     make_numpy_batch,
     make_padded_numpy_batch,
@@ -140,13 +142,29 @@ def _run_model_gradcheck(cfg, batch, sample_names=None, samples_per_param=3):
             config=cfg,
         )
 
-    grad_samples = finite_difference_samples(
-        loss_fn=_loss_fn(cfg, batch),
-        state=np_state,
-        samples=samples,
-        eps=1e-4,
-        stability_fn=stability_fn,
-    )
+    if stability_fn is not None:
+        route_report = classify_route_samples(
+            state=np_state,
+            samples=samples,
+            eps=1e-4,
+            stability_fn=stability_fn,
+            classification_attempts=4,
+            classification_eps_decay=10.0,
+        )
+        assert route_report.stable_count > 0
+        grad_samples = finite_difference_stable_samples(
+            loss_fn=_loss_fn(cfg, batch),
+            state=np_state,
+            classified_samples=route_report.samples,
+            eps=1e-4,
+        )
+    else:
+        grad_samples = finite_difference_samples(
+            loss_fn=_loss_fn(cfg, batch),
+            state=np_state,
+            samples=samples,
+            eps=1e-4,
+        )
     _assert_grad_samples_close(model, grad_samples)
     _assert_adamw_step_close(model, _torch_params(model), _torch_grads(model), param_names)
 
@@ -171,6 +189,53 @@ def test_numpy_small_ops_match_torch():
         reduction="mean",
     )
     np.testing.assert_allclose(torch_loss.item(), causal_lm_loss_numpy(logits, labels), atol=1e-6, rtol=1e-5)
+
+
+def test_route_classification_stable_boundary_unstable():
+    state = {"p": np.array([0.0], dtype=np.float64)}
+    samples = [("p", (0,))]
+
+    stable = classify_route_samples(
+        state=state,
+        samples=samples,
+        eps=1e-2,
+        stability_fn=lambda current_state: ("same",),
+        classification_attempts=3,
+        classification_eps_decay=10.0,
+    )
+    assert stable.stable_count == 1
+    assert stable.boundary_count == 0
+    assert stable.unstable_count == 0
+
+    def boundary_fingerprint(current_state):
+        return ("base",) if abs(float(current_state["p"][0])) < 5e-3 else ("changed",)
+
+    boundary = classify_route_samples(
+        state=state,
+        samples=samples,
+        eps=1e-2,
+        stability_fn=boundary_fingerprint,
+        classification_attempts=3,
+        classification_eps_decay=10.0,
+    )
+    assert boundary.stable_count == 0
+    assert boundary.boundary_count == 1
+    assert boundary.unstable_count == 0
+
+    def unstable_fingerprint(current_state):
+        return ("base",) if float(current_state["p"][0]) == 0.0 else ("changed",)
+
+    unstable = classify_route_samples(
+        state=state,
+        samples=samples,
+        eps=1e-2,
+        stability_fn=unstable_fingerprint,
+        classification_attempts=3,
+        classification_eps_decay=10.0,
+    )
+    assert unstable.stable_count == 0
+    assert unstable.boundary_count == 0
+    assert unstable.unstable_count == 1
 
 
 def test_numpy_dense_micro_full_train_step():

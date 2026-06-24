@@ -3,7 +3,9 @@ import torch
 
 from dsv3_native import DSV3ForCausalLM, set_seed, tiny_dsv3_config
 from dsv3_native.numpy_gradcheck import (
+    classify_route_samples,
     finite_difference_samples,
+    finite_difference_stable_samples,
     make_numpy_batch,
     make_padded_numpy_batch,
     representative_dense_lora_config,
@@ -11,7 +13,7 @@ from dsv3_native.numpy_gradcheck import (
     representative_non_interleave_config,
     sampled_parameter_indices,
 )
-from dsv3_native.numpy_reference import causal_lm_numpy, torch_state_dict_to_numpy
+from dsv3_native.numpy_reference import causal_lm_numpy, router_fingerprint_numpy, torch_state_dict_to_numpy
 
 
 def _torch_batch(batch):
@@ -97,6 +99,64 @@ def test_numpy_large_shape_sampled_gradient_dense_lora():
         )["loss"]
 
     grad_samples = finite_difference_samples(loss_fn=loss_fn, state=state, samples=samples, eps=1e-4)
+    named_params = dict(model.named_parameters())
+    for sample in grad_samples:
+        actual = named_params[sample.name].grad.detach().cpu().numpy()[sample.index]
+        np.testing.assert_allclose(actual, sample.numeric_grad, atol=3e-3, rtol=3e-2)
+
+
+def test_numpy_large_shape_moe_stable_route_sampled_gradient():
+    cfg = representative_moe_grouped_config(max_position_embeddings=128)
+    batch = make_padded_numpy_batch(cfg, batch_size=1, seq_len=32, seed=331, pad_width=4)
+
+    set_seed(2026, deterministic=True)
+    model = DSV3ForCausalLM(cfg).cpu().float()
+    state = torch_state_dict_to_numpy(model.state_dict(), dtype=np.float64)
+
+    model.train()
+    model.zero_grad(set_to_none=True)
+    torch_out = model(**_torch_batch(batch), use_cache=False)
+    torch_out["loss"].backward()
+
+    sample_names = [
+        "model.layers.1.mlp.experts.gate_up_proj",
+        "model.layers.1.mlp.experts.down_proj",
+        "model.layers.1.mlp.shared_experts.gate_proj.weight",
+        "lm_head.weight",
+    ]
+    samples = sampled_parameter_indices(state, param_names=sample_names, samples_per_param=1, seed=2026)
+
+    def loss_fn(current_state):
+        return causal_lm_numpy(
+            input_ids=batch["input_ids"],
+            attention_mask=batch["attention_mask"],
+            labels=batch["labels"],
+            state=current_state,
+            config=cfg,
+        )["loss"]
+
+    route_report = classify_route_samples(
+        state=state,
+        samples=samples,
+        eps=1e-4,
+        stability_fn=lambda current_state: router_fingerprint_numpy(
+            input_ids=batch["input_ids"],
+            attention_mask=batch["attention_mask"],
+            state=current_state,
+            config=cfg,
+        ),
+        classification_attempts=4,
+        classification_eps_decay=10.0,
+    )
+    assert route_report.attempted_count == len(samples)
+    assert route_report.stable_count > 0
+
+    grad_samples = finite_difference_stable_samples(
+        loss_fn=loss_fn,
+        state=state,
+        classified_samples=route_report.samples,
+        eps=1e-4,
+    )
     named_params = dict(model.named_parameters())
     for sample in grad_samples:
         actual = named_params[sample.name].grad.detach().cpu().numpy()[sample.index]

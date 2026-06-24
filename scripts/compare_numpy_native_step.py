@@ -13,8 +13,10 @@ from dsv3_native import DSV3ForCausalLM, build_adamw, set_seed, tiny_dsv3_config
 from dsv3_native.compare import TensorDiff, compare_tensors, print_diff_report
 from dsv3_native.numpy_gradcheck import (
     adamw_numpy_step,
+    classify_route_samples,
     dense_micro_config,
     finite_difference_samples,
+    finite_difference_stable_samples,
     iter_parameter_indices,
     make_numpy_batch,
     moe_micro_config,
@@ -56,6 +58,29 @@ def selected_tiny_param_names(state: Dict[str, np.ndarray]) -> List[str]:
         "lm_head.weight",
     ]
     return [name for name in candidates if name in state]
+
+
+def format_param_index(sample) -> str:
+    return f"{sample.name}{sample.index}"
+
+
+def print_route_classification_report(report, limit: int = 20) -> None:
+    attempted = report.attempted_count
+    print(
+        "routing_classification "
+        f"attempted_grad_points={attempted} "
+        f"stable_grad_points={report.stable_count} "
+        f"boundary_points={report.boundary_count} "
+        f"unstable_points={report.unstable_count} "
+        f"boundary_ratio={report.boundary_count}/{attempted}={report.boundary_ratio:.6f} "
+        f"unstable_rate={report.unstable_count}/{attempted}={report.unstable_rate:.6f}"
+    )
+    boundary_examples = [sample for sample in report.samples if sample.route_class == "boundary"][:limit]
+    unstable_examples = [sample for sample in report.samples if sample.route_class == "unstable"][:limit]
+    if boundary_examples:
+        print("boundary_examples=" + ", ".join(format_param_index(sample) for sample in boundary_examples))
+    if unstable_examples:
+        print("unstable_examples=" + ", ".join(format_param_index(sample) for sample in unstable_examples))
 
 
 def assert_diffs_close(diffs: Iterable[TensorDiff], label: str) -> None:
@@ -236,14 +261,37 @@ def run_case(args) -> None:
             config=cfg,
         )
 
-    grad_samples = finite_difference_samples(
-        loss_fn=loss_fn,
-        state=np_state,
-        samples=samples,
-        eps=args.fd_eps,
-        stability_fn=stability_fn,
-    )
+    if stability_fn is not None:
+        route_report = classify_route_samples(
+            state=np_state,
+            samples=samples,
+            eps=args.fd_eps,
+            stability_fn=stability_fn,
+            classification_attempts=4,
+            classification_eps_decay=10.0,
+        )
+        print_route_classification_report(route_report)
+        if route_report.stable_count < 1:
+            raise AssertionError("No stable route samples are available for finite-difference gradcheck.")
+        print(f"finite_difference_numpy_forward_count={2 * route_report.stable_count}")
+        grad_samples = finite_difference_stable_samples(
+            loss_fn=loss_fn,
+            state=np_state,
+            classified_samples=route_report.samples,
+            eps=args.fd_eps,
+        )
+    else:
+        print(f"finite_difference_numpy_forward_count={2 * len(samples)}")
+        grad_samples = finite_difference_samples(
+            loss_fn=loss_fn,
+            state=np_state,
+            samples=samples,
+            eps=args.fd_eps,
+        )
     grad_diffs = compare_grad_samples(model, grad_samples, grad_atol=args.grad_atol, grad_rtol=args.grad_rtol)
+    if stability_fn is not None:
+        passed = sum(1 for diff in grad_diffs if diff.allclose)
+        print(f"stable_grad_accuracy={passed}/{len(grad_diffs)}")
     print_diff_report(grad_diffs, limit=20)
     assert_diffs_close(grad_diffs, "gradient")
 

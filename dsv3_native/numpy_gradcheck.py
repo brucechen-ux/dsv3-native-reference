@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Callable, Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Callable, Dict, Iterable, List, Literal, Optional, Sequence, Tuple
 
 import numpy as np
 
@@ -13,6 +13,7 @@ from .numpy_reference import NumpyStateDict, clone_numpy_state
 ParamIndex = Tuple[str, Tuple[int, ...]]
 LossFn = Callable[[NumpyStateDict], float]
 StabilityFn = Callable[[NumpyStateDict], object]
+RouteClass = Literal["stable", "boundary", "unstable"]
 
 
 @dataclass
@@ -21,6 +22,55 @@ class GradSample:
     index: Tuple[int, ...]
     numeric_grad: float
     unstable: bool = False
+
+
+@dataclass
+class RouteClassifiedSample:
+    name: str
+    index: Tuple[int, ...]
+    route_class: RouteClass
+    stable_eps: Optional[float] = None
+
+
+@dataclass
+class RouteClassificationReport:
+    samples: List[RouteClassifiedSample]
+
+    @property
+    def stable_samples(self) -> List[ParamIndex]:
+        return [(sample.name, sample.index) for sample in self.samples if sample.route_class == "stable"]
+
+    @property
+    def boundary_samples(self) -> List[ParamIndex]:
+        return [(sample.name, sample.index) for sample in self.samples if sample.route_class == "boundary"]
+
+    @property
+    def unstable_samples(self) -> List[ParamIndex]:
+        return [(sample.name, sample.index) for sample in self.samples if sample.route_class == "unstable"]
+
+    @property
+    def attempted_count(self) -> int:
+        return len(self.samples)
+
+    @property
+    def stable_count(self) -> int:
+        return len(self.stable_samples)
+
+    @property
+    def boundary_count(self) -> int:
+        return len(self.boundary_samples)
+
+    @property
+    def unstable_count(self) -> int:
+        return len(self.unstable_samples)
+
+    @property
+    def boundary_ratio(self) -> float:
+        return self.boundary_count / self.attempted_count if self.attempted_count else 0.0
+
+    @property
+    def unstable_rate(self) -> float:
+        return self.unstable_count / self.attempted_count if self.attempted_count else 0.0
 
 
 @dataclass
@@ -314,6 +364,83 @@ def finite_difference_samples(
     return results
 
 
+def classify_route_samples(
+    state: NumpyStateDict,
+    samples: Sequence[ParamIndex],
+    eps: float,
+    stability_fn: Optional[StabilityFn],
+    classification_attempts: int = 4,
+    classification_eps_decay: float = 10.0,
+) -> RouteClassificationReport:
+    """Classify finite-difference points by whether MoE routing stays unchanged."""
+
+    if eps <= 0:
+        raise ValueError("eps must be positive")
+    if classification_attempts <= 0:
+        raise ValueError("classification_attempts must be positive")
+    if classification_eps_decay <= 1.0:
+        raise ValueError("classification_eps_decay must be greater than 1")
+
+    if stability_fn is None:
+        return RouteClassificationReport(
+            [
+                RouteClassifiedSample(name=name, index=index, route_class="stable", stable_eps=eps)
+                for name, index in samples
+            ]
+        )
+
+    baseline_fingerprint = stability_fn(state)
+    classified: List[RouteClassifiedSample] = []
+
+    for name, index in samples:
+        original = float(state[name][index])
+        route_class: RouteClass = "unstable"
+        stable_eps: Optional[float] = None
+
+        try:
+            for attempt in range(classification_attempts):
+                current_eps = eps / (classification_eps_decay**attempt)
+
+                state[name][index] = original + current_eps
+                plus_fingerprint = stability_fn(state)
+
+                state[name][index] = original - current_eps
+                minus_fingerprint = stability_fn(state)
+
+                state[name][index] = original
+                if plus_fingerprint == baseline_fingerprint and minus_fingerprint == baseline_fingerprint:
+                    route_class = "stable" if attempt == 0 else "boundary"
+                    stable_eps = current_eps
+                    break
+        finally:
+            state[name][index] = original
+
+        classified.append(
+            RouteClassifiedSample(
+                name=name,
+                index=index,
+                route_class=route_class,
+                stable_eps=stable_eps,
+            )
+        )
+
+    return RouteClassificationReport(classified)
+
+
+def finite_difference_stable_samples(
+    loss_fn: LossFn,
+    state: NumpyStateDict,
+    classified_samples: Sequence[RouteClassifiedSample],
+    eps: float = 1e-5,
+) -> List[GradSample]:
+    stable_samples = [
+        (sample.name, sample.index)
+        for sample in classified_samples
+        if sample.route_class == "stable"
+    ]
+    return finite_difference_samples(loss_fn=loss_fn, state=state, samples=stable_samples, eps=eps)
+
+
 def samples_to_grad_dict(
     samples: Sequence[GradSample],
     state: NumpyStateDict,
@@ -371,7 +498,10 @@ def adamw_numpy_step(
 
 __all__ = [
     "ParamIndex",
+    "RouteClass",
     "GradSample",
+    "RouteClassifiedSample",
+    "RouteClassificationReport",
     "AdamWResult",
     "dense_micro_config",
     "moe_micro_config",
@@ -382,7 +512,9 @@ __all__ = [
     "make_padded_numpy_batch",
     "iter_parameter_indices",
     "sampled_parameter_indices",
+    "classify_route_samples",
     "finite_difference_samples",
+    "finite_difference_stable_samples",
     "samples_to_grad_dict",
     "adamw_numpy_step",
 ]

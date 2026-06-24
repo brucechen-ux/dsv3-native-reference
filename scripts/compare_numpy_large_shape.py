@@ -13,7 +13,9 @@ sys.path.insert(0, str(ROOT))
 from dsv3_native import DSV3ForCausalLM, set_seed, tiny_dsv3_config
 from dsv3_native.compare import TensorDiff, compare_tensors, print_diff_report
 from dsv3_native.numpy_gradcheck import (
+    classify_route_samples,
     finite_difference_samples,
+    finite_difference_stable_samples,
     iter_parameter_indices,
     make_numpy_batch,
     make_padded_numpy_batch,
@@ -79,6 +81,30 @@ def trainable_param_names(model: torch.nn.Module) -> List[str]:
 
 def count_param_elements(state: Dict[str, np.ndarray], param_names: Iterable[str]) -> int:
     return sum(int(state[name].size) for name in param_names)
+
+
+def format_param_index(sample) -> str:
+    return f"{sample.name}{sample.index}"
+
+
+def print_route_classification_report(report, limit: int) -> None:
+    attempted = report.attempted_count
+    print(
+        "routing_classification "
+        f"attempted_grad_points={attempted} "
+        f"stable_grad_points={report.stable_count} "
+        f"boundary_points={report.boundary_count} "
+        f"unstable_points={report.unstable_count} "
+        f"boundary_ratio={report.boundary_count}/{attempted}={report.boundary_ratio:.6f} "
+        f"unstable_rate={report.unstable_count}/{attempted}={report.unstable_rate:.6f}"
+    )
+
+    boundary_examples = [sample for sample in report.samples if sample.route_class == "boundary"][:limit]
+    unstable_examples = [sample for sample in report.samples if sample.route_class == "unstable"][:limit]
+    if boundary_examples:
+        print("boundary_examples=" + ", ".join(format_param_index(sample) for sample in boundary_examples))
+    if unstable_examples:
+        print("unstable_examples=" + ", ".join(format_param_index(sample) for sample in unstable_examples))
 
 
 def assert_diffs_close(diffs: Iterable[TensorDiff], label: str, limit: int) -> None:
@@ -193,8 +219,7 @@ def compare_sampled_grad(model, cfg, state, batch, device, args):
 
     print(
         f"grad_mode={args.grad_mode} checked_param_tensors={len(param_names)} "
-        f"checked_param_elements={total_param_elements} finite_difference_points={len(samples)} "
-        f"numpy_forward_count={2 * len(samples)}"
+        f"checked_param_elements={total_param_elements} attempted_grad_points={len(samples)}"
     )
 
     def loss_fn(current_state):
@@ -216,13 +241,40 @@ def compare_sampled_grad(model, cfg, state, batch, device, args):
         )
 
     start = time.perf_counter()
-    grad_samples = finite_difference_samples(
-        loss_fn=loss_fn,
-        state=state,
-        samples=samples,
-        eps=args.fd_eps,
-        stability_fn=stability_fn,
-    )
+    route_report = None
+    route_classification_enabled = args.route_classification == "on" and stability_fn is not None
+    if route_classification_enabled:
+        route_report = classify_route_samples(
+            state=state,
+            samples=samples,
+            eps=args.fd_eps,
+            stability_fn=stability_fn,
+            classification_attempts=args.classification_attempts,
+            classification_eps_decay=args.classification_eps_decay,
+        )
+        print_route_classification_report(route_report, limit=args.route_report_limit)
+        if route_report.stable_count < args.min_stable_grad_samples:
+            raise AssertionError(
+                f"stable_grad_points={route_report.stable_count} is smaller than "
+                f"--min-stable-grad-samples={args.min_stable_grad_samples}; try another seed, "
+                "a smaller --fd-eps, fewer router-sensitive samples, or a more stable batch."
+            )
+        print(f"finite_difference_numpy_forward_count={2 * route_report.stable_count}")
+        grad_samples = finite_difference_stable_samples(
+            loss_fn=loss_fn,
+            state=state,
+            classified_samples=route_report.samples,
+            eps=args.fd_eps,
+        )
+    else:
+        print(f"finite_difference_numpy_forward_count={2 * len(samples)}")
+        grad_samples = finite_difference_samples(
+            loss_fn=loss_fn,
+            state=state,
+            samples=samples,
+            eps=args.fd_eps,
+            stability_fn=stability_fn,
+        )
     numpy_elapsed = time.perf_counter() - start
 
     named_params = dict(model.named_parameters())
@@ -245,6 +297,11 @@ def compare_sampled_grad(model, cfg, state, batch, device, args):
             )
         )
 
+    if route_report is not None:
+        passed = sum(1 for diff in diffs if diff.allclose)
+        total = len(diffs)
+        print(f"stable_grad_accuracy={passed}/{total}")
+
     return diffs, torch_elapsed, numpy_elapsed
 
 
@@ -264,6 +321,11 @@ def main() -> None:
     parser.add_argument("--pad-width", type=int, default=0)
     parser.add_argument("--skip-grad", action="store_true")
     parser.add_argument("--grad-mode", choices=["sampled", "full"], default="sampled")
+    parser.add_argument("--route-classification", choices=["off", "on"], default="on")
+    parser.add_argument("--classification-attempts", type=int, default=4)
+    parser.add_argument("--classification-eps-decay", type=float, default=10.0)
+    parser.add_argument("--min-stable-grad-samples", type=int, default=1)
+    parser.add_argument("--route-report-limit", type=int, default=20)
     parser.add_argument("--samples-per-param", type=int, default=1)
     parser.add_argument("--full-grad-max-params", type=int, default=20000)
     parser.add_argument("--allow-slow-full-grad", action="store_true")
