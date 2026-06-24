@@ -247,7 +247,7 @@ def _compress_csa_numpy(
 ) -> np.ndarray:
     batch = hidden_states.shape[0]
     compress_rate = config.compress_rates["compressed_sparse_attention"]
-    head_dim = config.head_dim
+    head_dim = state[f"{prefix}.position_bias"].shape[-1] // 2
     kv = linear_numpy(hidden_states, state[f"{prefix}.kv_proj.weight"])
     gate = linear_numpy(hidden_states, state[f"{prefix}.gate_proj.weight"])
     usable = (kv.shape[1] // compress_rate) * compress_rate
