@@ -34,8 +34,13 @@ def clone_numpy_state(state: NumpyStateDict) -> NumpyStateDict:
     return {name: value.copy() for name, value in state.items()}
 
 
+def _torch_float_dtype(x: np.ndarray) -> np.dtype:
+    return np.dtype(np.float32 if x.dtype == np.float32 else np.float64)
+
+
 def sigmoid_numpy(x: np.ndarray) -> np.ndarray:
-    return 1.0 / (1.0 + np.exp(-x))
+    work = x.astype(_torch_float_dtype(x), copy=False)
+    return 1.0 / (1.0 + np.exp(-work))
 
 
 def silu_numpy(x: np.ndarray) -> np.ndarray:
@@ -43,7 +48,9 @@ def silu_numpy(x: np.ndarray) -> np.ndarray:
 
 
 def sqrtsoftplus_numpy(x: np.ndarray) -> np.ndarray:
-    return np.sqrt(np.logaddexp(0.0, x))
+    work = x.astype(_torch_float_dtype(x), copy=False)
+    zero = np.array(0.0, dtype=work.dtype)
+    return np.sqrt(np.logaddexp(zero, work))
 
 
 def router_activation_numpy(x: np.ndarray, name: str) -> np.ndarray:
@@ -57,9 +64,12 @@ def router_activation_numpy(x: np.ndarray, name: str) -> np.ndarray:
 
 
 def linear_numpy(x: np.ndarray, weight: np.ndarray, bias: Optional[np.ndarray] = None) -> np.ndarray:
-    out = np.matmul(x, np.swapaxes(weight, -1, -2))
+    compute_dtype = _torch_float_dtype(x) if np.issubdtype(x.dtype, np.floating) else _torch_float_dtype(weight)
+    x_work = x.astype(compute_dtype, copy=False)
+    weight_work = weight.astype(compute_dtype, copy=False)
+    out = np.matmul(x_work, np.swapaxes(weight_work, -1, -2))
     if bias is not None:
-        out = out + bias
+        out = out + bias.astype(compute_dtype, copy=False)
     return out
 
 
@@ -68,15 +78,19 @@ def embedding_numpy(input_ids: np.ndarray, weight: np.ndarray) -> np.ndarray:
 
 
 def rms_norm_numpy(hidden_states: np.ndarray, weight: np.ndarray, eps: float) -> np.ndarray:
-    hidden_states_fp64 = hidden_states.astype(np.float64)
-    variance = np.mean(np.square(hidden_states_fp64), axis=-1, keepdims=True)
-    return hidden_states_fp64 * (1.0 / np.sqrt(variance + eps)) * weight
+    input_dtype = _torch_float_dtype(hidden_states)
+    hidden_states_fp32 = hidden_states.astype(np.float32, copy=False)
+    variance = np.mean(np.square(hidden_states_fp32), axis=-1, keepdims=True)
+    normalized = hidden_states_fp32 * (1.0 / np.sqrt(variance + eps))
+    return normalized.astype(input_dtype, copy=False) * weight.astype(input_dtype, copy=False)
 
 
 def unweighted_rms_norm_numpy(hidden_states: np.ndarray, eps: float) -> np.ndarray:
-    hidden_states_fp64 = hidden_states.astype(np.float64)
-    variance = np.mean(np.square(hidden_states_fp64), axis=-1, keepdims=True)
-    return hidden_states_fp64 * (1.0 / np.sqrt(variance + eps))
+    input_dtype = _torch_float_dtype(hidden_states)
+    hidden_states_fp32 = hidden_states.astype(np.float32, copy=False)
+    variance = np.mean(np.square(hidden_states_fp32), axis=-1, keepdims=True)
+    normalized = hidden_states_fp32 * (1.0 / np.sqrt(variance + eps))
+    return normalized.astype(input_dtype, copy=False)
 
 
 def rotate_half_interleaved_numpy(x: np.ndarray) -> np.ndarray:
@@ -99,8 +113,8 @@ def rotary_embedding_numpy(
     base = rope_parameters.get("rope_theta", 10000.0)
     partial_rotary_factor = rope_parameters.get("partial_rotary_factor", config.partial_rotary_factor)
     dim = int(config.head_dim * partial_rotary_factor)
-    inv_freq = 1.0 / (base ** (np.arange(0, dim, 2, dtype=np.float64) / dim))
-    freqs = position_ids.astype(np.float64)[..., None] * inv_freq[None, None, :]
+    inv_freq = 1.0 / (base ** (np.arange(0, dim, 2, dtype=np.float32) / dim))
+    freqs = position_ids.astype(np.float32)[..., None] * inv_freq[None, None, :]
     return np.cos(freqs).astype(dtype), np.sin(freqs).astype(dtype)
 
 
@@ -115,7 +129,11 @@ def apply_rotary_pos_emb_numpy(
     rope_dim = cos.shape[-1]
     nope = x[..., :-rope_dim] if rope_dim < x.shape[-1] else x[..., :0]
     rope = x[..., -rope_dim:]
-    rotated = rope.astype(np.float64) * cos + rotate_half_interleaved_numpy(rope).astype(np.float64) * sin
+    compute_dtype = _torch_float_dtype(x)
+    rotated = (
+        rope.astype(compute_dtype, copy=False) * cos.astype(compute_dtype, copy=False)
+        + rotate_half_interleaved_numpy(rope).astype(compute_dtype, copy=False) * sin.astype(compute_dtype, copy=False)
+    )
     return np.concatenate((nope, rotated.astype(x.dtype, copy=False)), axis=-1)
 
 
@@ -139,10 +157,11 @@ def create_sliding_window_causal_mask_numpy(
     return mask
 
 
-def softmax_numpy(x: np.ndarray, axis: int = -1) -> np.ndarray:
-    x64 = x.astype(np.float64)
-    x64 = x64 - np.max(x64, axis=axis, keepdims=True)
-    exp = np.exp(x64)
+def softmax_numpy(x: np.ndarray, axis: int = -1, dtype: Optional[np.dtype] = None) -> np.ndarray:
+    compute_dtype = np.dtype(dtype) if dtype is not None else _torch_float_dtype(x)
+    work = x.astype(compute_dtype, copy=False)
+    work = work - np.max(work, axis=axis, keepdims=True)
+    exp = np.exp(work)
     return exp / np.sum(exp, axis=axis, keepdims=True)
 
 
@@ -175,13 +194,14 @@ def grouped_linear_numpy(
     n_groups: int,
     bias: Optional[np.ndarray] = None,
 ) -> np.ndarray:
+    compute_dtype = _torch_float_dtype(x)
     input_shape = x.shape[:-2]
     hidden_dim = x.shape[-1]
-    w = weight.reshape(n_groups, -1, hidden_dim).transpose(0, 2, 1)
-    flat = x.reshape(-1, n_groups, hidden_dim).transpose(1, 0, 2)
+    w = weight.astype(compute_dtype, copy=False).reshape(n_groups, -1, hidden_dim).transpose(0, 2, 1)
+    flat = x.astype(compute_dtype, copy=False).reshape(-1, n_groups, hidden_dim).transpose(1, 0, 2)
     y = np.matmul(flat, w).transpose(1, 0, 2).reshape(*input_shape, n_groups, -1)
     if bias is not None:
-        y = y + bias.reshape(n_groups, -1)
+        y = y + bias.astype(compute_dtype, copy=False).reshape(n_groups, -1)
     return y
 
 
@@ -203,8 +223,9 @@ def _compress_hca_numpy(
 
     n_windows = chunk_kv.shape[1] // compress_rate
     chunk_kv = chunk_kv.reshape(batch, n_windows, compress_rate, -1)
-    chunk_gate = chunk_gate.reshape(batch, n_windows, compress_rate, -1) + state[f"{prefix}.position_bias"]
-    compressed = (chunk_kv * softmax_numpy(chunk_gate, axis=2)).sum(axis=2)
+    position_bias = state[f"{prefix}.position_bias"].astype(chunk_gate.dtype, copy=False)
+    chunk_gate = chunk_gate.reshape(batch, n_windows, compress_rate, -1) + position_bias
+    compressed = (chunk_kv * softmax_numpy(chunk_gate, axis=2, dtype=np.float32).astype(chunk_kv.dtype)).sum(axis=2)
     compressed = rms_norm_numpy(compressed, state[f"{prefix}.kv_norm.weight"], eps=config.rms_norm_eps)
     positions = np.broadcast_to(
         (np.arange(n_windows, dtype=np.int64) * compress_rate)[None, :],
@@ -258,7 +279,8 @@ def _compress_csa_numpy(
 
     n_windows = chunk_kv.shape[1] // compress_rate
     chunk_kv = chunk_kv.reshape(batch, n_windows, compress_rate, -1)
-    chunk_gate = chunk_gate.reshape(batch, n_windows, compress_rate, -1) + state[f"{prefix}.position_bias"]
+    position_bias = state[f"{prefix}.position_bias"].astype(chunk_gate.dtype, copy=False)
+    chunk_gate = chunk_gate.reshape(batch, n_windows, compress_rate, -1) + position_bias
     new_kv = np.zeros((batch, n_windows, 2 * compress_rate, head_dim), dtype=chunk_kv.dtype)
     new_gate = np.full((batch, n_windows, 2 * compress_rate, head_dim), -np.inf, dtype=chunk_gate.dtype)
     new_kv[:, :, compress_rate:] = chunk_kv[..., head_dim:]
@@ -266,7 +288,7 @@ def _compress_csa_numpy(
     if n_windows > 1:
         new_kv[:, 1:, :compress_rate] = chunk_kv[:, :-1, :, :head_dim]
         new_gate[:, 1:, :compress_rate] = chunk_gate[:, :-1, :, :head_dim]
-    compressed = (new_kv * softmax_numpy(new_gate, axis=2)).sum(axis=2)
+    compressed = (new_kv * softmax_numpy(new_gate, axis=2, dtype=np.float32).astype(new_kv.dtype)).sum(axis=2)
     compressed = rms_norm_numpy(compressed, state[f"{prefix}.kv_norm.weight"], eps=config.rms_norm_eps)
     positions = np.broadcast_to(
         (np.arange(n_windows, dtype=np.int64) * compress_rate)[None, :],
@@ -284,9 +306,10 @@ def indexer_scorer_numpy(
     prefix: str,
     config: DeepseekV4Config,
 ) -> np.ndarray:
-    scores = np.matmul(q.astype(np.float64), compressed_kv.transpose(0, 2, 1)[:, None])
+    scores = np.matmul(q.astype(np.float32, copy=False), compressed_kv.astype(np.float32, copy=False).transpose(0, 2, 1)[:, None])
     scores = np.maximum(scores, 0.0) * (config.index_head_dim**-0.5)
-    weights = linear_numpy(hidden_states, state[f"{prefix}.weights_proj.weight"]) * (config.index_n_heads**-0.5)
+    weights = linear_numpy(hidden_states, state[f"{prefix}.weights_proj.weight"]).astype(np.float32, copy=False)
+    weights = weights * (config.index_n_heads**-0.5)
     return (scores * weights[..., None]).sum(axis=2)
 
 
@@ -388,12 +411,12 @@ def eager_attention_numpy(
         attn_weights = attn_weights + attention_mask
 
     sink_logits = np.broadcast_to(
-        sinks.reshape(1, -1, 1, 1),
+        sinks.astype(query.dtype, copy=False).reshape(1, -1, 1, 1),
         (query.shape[0], query.shape[1], query.shape[-2], 1),
     )
     combined_logits = np.concatenate((attn_weights, sink_logits), axis=-1)
     combined_logits = combined_logits - np.max(combined_logits, axis=-1, keepdims=True)
-    probs = softmax_numpy(combined_logits, axis=-1)
+    probs = softmax_numpy(combined_logits, axis=-1, dtype=combined_logits.dtype)
     scores = probs[..., :-1]
     attn_output = np.matmul(scores, value_states).transpose(0, 2, 1, 3)
     return attn_output, scores
@@ -486,12 +509,14 @@ def hyper_connection_numpy(
     flat = unweighted_rms_norm_numpy(hidden_streams.reshape(*hidden_streams.shape[:2], -1), eps=config.rms_norm_eps)
     mixes = linear_numpy(flat, state[f"{prefix}.fn"])
     pre_w, post_w, comb_w = np.split(mixes, [hc, 2 * hc], axis=-1)
-    pre_b, post_b, comb_b = np.split(state[f"{prefix}.base"], [hc, 2 * hc], axis=0)
-    pre_scale, post_scale, comb_scale = state[f"{prefix}.scale"]
+    base = state[f"{prefix}.base"].astype(mixes.dtype, copy=False)
+    scale = state[f"{prefix}.scale"].astype(mixes.dtype, copy=False)
+    pre_b, post_b, comb_b = np.split(base, [hc, 2 * hc], axis=0)
+    pre_scale, post_scale, comb_scale = scale
     pre = sigmoid_numpy(pre_w * pre_scale + pre_b) + config.hc_eps
     post = 2.0 * sigmoid_numpy(post_w * post_scale + post_b)
     comb_logits = comb_w.reshape(*comb_w.shape[:-1], hc, hc) * comb_scale + comb_b.reshape(hc, hc)
-    comb = softmax_numpy(comb_logits, axis=-1) + config.hc_eps
+    comb = softmax_numpy(comb_logits, axis=-1, dtype=comb_logits.dtype) + config.hc_eps
     comb = comb / (comb.sum(axis=-2, keepdims=True) + config.hc_eps)
     for _ in range(config.hc_sinkhorn_iters - 1):
         comb = comb / (comb.sum(axis=-1, keepdims=True) + config.hc_eps)
@@ -508,7 +533,9 @@ def hyper_head_numpy(
 ) -> np.ndarray:
     flat = unweighted_rms_norm_numpy(hidden_streams.reshape(*hidden_streams.shape[:2], -1), eps=config.rms_norm_eps)
     mixes = linear_numpy(flat, state[f"{prefix}.hc_fn"])
-    pre = sigmoid_numpy(mixes * state[f"{prefix}.hc_scale"] + state[f"{prefix}.hc_base"]) + config.hc_eps
+    hc_scale = state[f"{prefix}.hc_scale"].astype(mixes.dtype, copy=False)
+    hc_base = state[f"{prefix}.hc_base"].astype(mixes.dtype, copy=False)
+    pre = sigmoid_numpy(mixes * hc_scale + hc_base) + config.hc_eps
     return (pre[..., None] * hidden_streams).sum(axis=2)
 
 
@@ -533,10 +560,10 @@ def topk_router_numpy(
     prefix: str,
     config: DeepseekV4Config,
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
-    hidden_flat = hidden_states.reshape(-1, config.hidden_size).astype(np.float64)
+    hidden_flat = hidden_states.reshape(-1, config.hidden_size).astype(_torch_float_dtype(hidden_states), copy=False)
     logits = linear_numpy(hidden_flat, state[f"{prefix}.weight"])
     scores = router_activation_numpy(logits, config.scoring_func)
-    choice_scores = scores + state[f"{prefix}.e_score_correction_bias"]
+    choice_scores = scores + state[f"{prefix}.e_score_correction_bias"].astype(scores.dtype, copy=False)
     indices = _topk_indices(choice_scores, config.num_experts_per_tok, axis=-1).astype(np.int64)
     weights = np.take_along_axis(scores, indices, axis=-1)
     weights = weights / (weights.sum(axis=-1, keepdims=True) + 1e-20)
@@ -550,7 +577,7 @@ def hash_router_numpy(
     prefix: str,
     config: DeepseekV4Config,
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
-    hidden_flat = hidden_states.reshape(-1, config.hidden_size).astype(np.float64)
+    hidden_flat = hidden_states.reshape(-1, config.hidden_size).astype(_torch_float_dtype(hidden_states), copy=False)
     logits = linear_numpy(hidden_flat, state[f"{prefix}.weight"])
     scores = router_activation_numpy(logits, config.scoring_func)
     indices = state[f"{prefix}.tid2eid"][input_ids.reshape(-1)].astype(np.int64)
@@ -672,7 +699,7 @@ def model_numpy(
     if attention_mask is not None:
         attention_mask = np.asarray(attention_mask)
 
-    inputs_embeds = embedding_numpy(input_ids, state["model.embed_tokens.weight"])
+    inputs_embeds = embedding_numpy(input_ids, state["model.embed_tokens.weight"]).astype(np.float32, copy=False)
     batch_size, seq_length = inputs_embeds.shape[:2]
     if position_ids is None:
         position_ids = np.broadcast_to(np.arange(seq_length, dtype=np.int64)[None, :], (batch_size, seq_length))
@@ -779,7 +806,7 @@ def router_fingerprint_numpy(
 
     validate_config(config)
     input_ids = np.asarray(input_ids, dtype=np.int64)
-    inputs_embeds = embedding_numpy(input_ids, state["model.embed_tokens.weight"])
+    inputs_embeds = embedding_numpy(input_ids, state["model.embed_tokens.weight"]).astype(np.float32, copy=False)
     batch_size, seq_length = inputs_embeds.shape[:2]
     if position_ids is None:
         position_ids = np.broadcast_to(np.arange(seq_length, dtype=np.int64)[None, :], (batch_size, seq_length))

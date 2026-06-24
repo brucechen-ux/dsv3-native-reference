@@ -178,6 +178,18 @@ def compare_forward(model, cfg, state, batch, device, atol, rtol):
             rtol=rtol,
         ),
     ]
+    for idx, (torch_hidden, numpy_hidden) in enumerate(zip(torch_out["hidden_states"], numpy_out["hidden_states"])):
+        if idx == len(torch_out["hidden_states"]) - 1:
+            continue
+        diffs.append(
+            compare_tensors(
+                torch_hidden,
+                torch.from_numpy(numpy_hidden),
+                name=f"hidden_states[{idx}]",
+                atol=atol,
+                rtol=rtol,
+            )
+        )
     return diffs, torch_elapsed, numpy_elapsed
 
 
