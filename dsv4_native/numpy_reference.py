@@ -347,7 +347,7 @@ def indexer_numpy(
     entry_indices = np.arange(compressed_len, dtype=np.int64)
     future_mask = entry_indices[None, None, :] >= causal_threshold[..., None]
     index_scores = np.where(future_mask, -np.inf, index_scores)
-    top_k_indices = np.argsort(-index_scores, axis=-1)[..., :top_k].astype(np.int64)
+    top_k_indices = np.argsort(-index_scores, axis=-1, kind="stable")[..., :top_k].astype(np.int64)
     invalid = top_k_indices >= causal_threshold[..., None]
     return np.where(invalid, -1, top_k_indices)
 
@@ -551,7 +551,7 @@ def mlp_numpy(
 
 
 def _topk_indices(x: np.ndarray, k: int, axis: int = -1) -> np.ndarray:
-    return np.argsort(-x, axis=axis)[..., :k]
+    return np.argsort(-x, axis=axis, kind="stable")[..., :k]
 
 
 def topk_router_numpy(

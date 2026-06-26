@@ -47,6 +47,10 @@ def router_activation(name: str):
     raise ValueError(f"unsupported V4 router scoring_func: {name}")
 
 
+def stable_topk_indices(scores: torch.Tensor, k: int, dim: int = -1) -> torch.Tensor:
+    return torch.argsort(scores, dim=dim, descending=True, stable=True).narrow(dim, 0, k)
+
+
 class DeepseekV4RMSNorm(nn.Module):
     def __init__(self, hidden_size: int, eps: float = 1e-6) -> None:
         super().__init__()
@@ -239,7 +243,7 @@ class DeepseekV4Indexer(nn.Module):
         entry_indices = torch.arange(compressed_len, device=index_scores.device)
         future_mask = entry_indices.view(1, 1, -1) >= causal_threshold.unsqueeze(-1)
         index_scores = index_scores.masked_fill(future_mask, float("-inf"))
-        top_k_indices = index_scores.topk(top_k, dim=-1).indices
+        top_k_indices = stable_topk_indices(index_scores, top_k, dim=-1)
         invalid = top_k_indices >= causal_threshold.unsqueeze(-1)
         return torch.where(invalid, torch.full_like(top_k_indices, -1), top_k_indices)
 
@@ -504,7 +508,7 @@ class DeepseekV4TopKRouter(nn.Module):
         flat = hidden_states.reshape(-1, self.hidden_dim)
         logits = F.linear(flat, self.weight)
         scores = self.score_fn(logits)
-        indices = torch.topk(scores + self.e_score_correction_bias, self.top_k, dim=-1, sorted=False).indices
+        indices = stable_topk_indices(scores + self.e_score_correction_bias, self.top_k, dim=-1)
         weights = scores.gather(1, indices)
         weights = weights / (weights.sum(dim=-1, keepdim=True) + 1e-20)
         return logits, weights * self.routed_scaling_factor, indices
