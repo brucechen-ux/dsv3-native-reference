@@ -81,11 +81,18 @@ def _loss_fn(cfg, batch):
     return fn
 
 
+def _torch_grad_at_sample(named_params, sample):
+    param = named_params[sample.name]
+    if param.grad is None:
+        return np.array(0.0, dtype=np.float64)
+    return param.grad.detach().cpu().numpy()[sample.index]
+
+
 def _assert_grad_samples_close(model, samples, atol=3e-3, rtol=3e-2):
     named_params = dict(model.named_parameters())
     for sample in samples:
         assert not sample.unstable, f"unstable top-k route at {sample.name}{sample.index}"
-        actual = named_params[sample.name].grad.detach().cpu().numpy()[sample.index]
+        actual = _torch_grad_at_sample(named_params, sample)
         np.testing.assert_allclose(actual, sample.numeric_grad, atol=atol, rtol=rtol)
 
 
@@ -107,7 +114,8 @@ def _assert_adamw_step_close(model, before_np, torch_grads, param_names, lr=1e-3
 
     for name, param in model.named_parameters():
         torch_delta = (param.detach() - before_torch[name]).cpu().numpy()
-        np.testing.assert_allclose(torch_delta, numpy_step.deltas[name], atol=3e-6, rtol=3e-4)
+        numpy_delta = numpy_step.deltas.get(name, np.zeros_like(before_np[name]))
+        np.testing.assert_allclose(torch_delta, numpy_delta, atol=3e-6, rtol=3e-4)
 
 
 def _run_model_gradcheck(cfg, batch, sample_names=None, samples_per_param=3):

@@ -138,6 +138,12 @@ def compare_forward(model, cfg, np_state, np_batch, atol: float, rtol: float) ->
     return diffs
 
 
+def torch_grad_at_sample(param: torch.nn.Parameter, sample) -> torch.Tensor:
+    if param.grad is None:
+        return param.detach().new_zeros(()).cpu()
+    return param.grad.detach().cpu()[sample.index]
+
+
 def compare_grad_samples(model, grad_samples, grad_atol: float, grad_rtol: float) -> List[TensorDiff]:
     diffs = []
     for sample in grad_samples:
@@ -147,7 +153,7 @@ def compare_grad_samples(model, grad_samples, grad_atol: float, grad_rtol: float
                 "try another seed or increase router margins."
             )
         param = dict(model.named_parameters())[sample.name]
-        torch_grad = param.grad.detach().cpu()[sample.index]
+        torch_grad = torch_grad_at_sample(param, sample)
         numpy_grad = torch.tensor(sample.numeric_grad, dtype=torch_grad.dtype)
         diffs.append(
             compare_tensors(
@@ -188,7 +194,8 @@ def compare_adamw_step(
     diffs = []
     for name, param in model.named_parameters():
         torch_delta = param.detach().cpu() - before_torch[name]
-        numpy_delta = torch.from_numpy(numpy_step.deltas[name]).to(dtype=torch_delta.dtype)
+        numpy_delta_np = numpy_step.deltas.get(name, np.zeros_like(before_np[name]))
+        numpy_delta = torch.from_numpy(numpy_delta_np).to(dtype=torch_delta.dtype)
         diffs.append(
             compare_tensors(
                 torch_delta,

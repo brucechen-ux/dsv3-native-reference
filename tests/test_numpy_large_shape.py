@@ -20,6 +20,13 @@ def _torch_batch(batch):
     return {name: torch.from_numpy(value).long() for name, value in batch.items()}
 
 
+def _torch_grad_at_sample(named_params, sample):
+    param = named_params[sample.name]
+    if param.grad is None:
+        return np.array(0.0, dtype=np.float64)
+    return param.grad.detach().cpu().numpy()[sample.index]
+
+
 def _assert_forward_close(cfg, batch, atol=2e-5, rtol=2e-5):
     set_seed(2026, deterministic=True)
     model = DSV4ForCausalLM(cfg).cpu().float()
@@ -102,7 +109,7 @@ def test_numpy_large_shape_sampled_gradient_dense_lora():
     grad_samples = finite_difference_samples(loss_fn=loss_fn, state=state, samples=samples, eps=1e-4)
     named_params = dict(model.named_parameters())
     for sample in grad_samples:
-        actual = named_params[sample.name].grad.detach().cpu().numpy()[sample.index]
+        actual = _torch_grad_at_sample(named_params, sample)
         np.testing.assert_allclose(actual, sample.numeric_grad, atol=3e-3, rtol=3e-2)
 
 
@@ -161,7 +168,7 @@ def test_numpy_large_shape_moe_stable_route_sampled_gradient():
     )
     named_params = dict(model.named_parameters())
     for sample in grad_samples:
-        actual = named_params[sample.name].grad.detach().cpu().numpy()[sample.index]
+        actual = _torch_grad_at_sample(named_params, sample)
         np.testing.assert_allclose(actual, sample.numeric_grad, atol=3e-3, rtol=3e-2)
 
 

@@ -802,7 +802,7 @@ def router_fingerprint_numpy(
     attention_mask: Optional[np.ndarray] = None,
     position_ids: Optional[np.ndarray] = None,
 ) -> Tuple[Tuple[int, ...], ...]:
-    """Return routed expert choices for MoE layers, used to detect finite-diff discontinuities."""
+    """Return discrete MoE and CSA choices, used to detect finite-diff discontinuities."""
 
     validate_config(config)
     input_ids = np.asarray(input_ids, dtype=np.int64)
@@ -840,6 +840,19 @@ def router_fingerprint_numpy(
         prefix = f"model.layers.{layer_idx}"
         post, comb, collapsed = hyper_connection_numpy(hidden_states, state, f"{prefix}.attn_hc", config)
         attn_input = rms_norm_numpy(collapsed, state[f"{prefix}.input_layernorm.weight"], eps=config.rms_norm_eps)
+        if config.layer_types[layer_idx] == "compressed_sparse_attention":
+            attn_prefix = f"{prefix}.self_attn"
+            q_residual = linear_numpy(attn_input, state[f"{attn_prefix}.q_a_proj.weight"])
+            q_residual = rms_norm_numpy(q_residual, state[f"{attn_prefix}.q_a_norm.weight"], eps=config.rms_norm_eps)
+            csa_indices = indexer_numpy(
+                attn_input,
+                q_residual,
+                state,
+                f"{attn_prefix}.compressor.indexer",
+                config,
+                position_ids,
+            )
+            fingerprints.append(tuple(np.sort(csa_indices, axis=-1).reshape(-1).tolist()))
         attn_output, _ = attention_numpy(
             attn_input,
             state,

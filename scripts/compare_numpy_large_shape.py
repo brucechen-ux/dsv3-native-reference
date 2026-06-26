@@ -88,6 +88,13 @@ def count_param_elements(state: Dict[str, np.ndarray], param_names: Iterable[str
     return sum(int(state[name].size) for name in param_names)
 
 
+def torch_grad_at_sample(named_params: Dict[str, torch.nn.Parameter], sample) -> torch.Tensor:
+    param = named_params[sample.name]
+    if param.grad is None:
+        return param.detach().new_zeros(()).cpu()
+    return param.grad.detach().cpu()[sample.index]
+
+
 def format_param_index(sample) -> str:
     return f"{sample.name}{sample.index}"
 
@@ -294,13 +301,16 @@ def compare_sampled_grad(model, cfg, state, batch, device, args):
 
     named_params = dict(model.named_parameters())
     diffs = []
+    none_grad_points = 0
     for sample in grad_samples:
         if sample.unstable:
             raise AssertionError(
                 f"Unstable top-k route during finite difference at {sample.name}{sample.index}; "
                 "rerun with another seed, fewer router-sensitive samples, or a more stable router margin."
             )
-        torch_grad = named_params[sample.name].grad.detach().cpu()[sample.index]
+        if named_params[sample.name].grad is None:
+            none_grad_points += 1
+        torch_grad = torch_grad_at_sample(named_params, sample)
         numpy_grad = torch.tensor(sample.numeric_grad, dtype=torch_grad.dtype)
         diffs.append(
             compare_tensors(
@@ -311,6 +321,9 @@ def compare_sampled_grad(model, cfg, state, batch, device, args):
                 rtol=args.grad_rtol,
             )
         )
+
+    if none_grad_points:
+        print(f"autograd_none_grad_points={none_grad_points}")
 
     if route_report is not None:
         passed = sum(1 for diff in diffs if diff.allclose)
